@@ -295,56 +295,116 @@ export const CONTAINER_TYPE_TO_LABEL: Record<string, string> = {
   companion_object: 'Class',
 };
 
+const findGoMethodReceiverOwnerId = (node: any, filePath: string): string | null => {
+  if (node.type !== 'method_declaration') return null;
+  const receiver = node.childForFieldName?.('receiver');
+  if (!receiver) return null;
+  const paramDecl = receiver.namedChildren?.find?.((c: any) => c.type === 'parameter_declaration');
+  if (!paramDecl) return null;
+  const typeNode = paramDecl.childForFieldName?.('type');
+  if (!typeNode) return null;
+  const inner = typeNode.type === 'pointer_type' ? typeNode.firstNamedChild : typeNode;
+  if (inner && (inner.type === 'type_identifier' || inner.type === 'identifier')) {
+    return generateId('Struct', `${filePath}:${inner.text}`);
+  }
+  return null;
+};
+
+const findContainerIdFromNode = (node: any, filePath: string): string | null => {
+  if (node.type === 'method_declaration') {
+    return findGoMethodReceiverOwnerId(node, filePath);
+  }
+  if (!CLASS_CONTAINER_TYPES.has(node.type)) return null;
+
+  if (node.type === 'impl_item') {
+    const children = node.children ?? [];
+    const forIdx = children.findIndex((c: any) => c.text === 'for');
+    if (forIdx !== -1) {
+      const nameNode = children.slice(forIdx + 1).find((c: any) =>
+        c.type === 'type_identifier' || c.type === 'identifier'
+      );
+      if (nameNode) {
+        return generateId('Impl', `${filePath}:${nameNode.text}`);
+      }
+    }
+  }
+
+  const nameNode = node.childForFieldName?.('name')
+    ?? node.children?.find((c: any) =>
+      c.type === 'type_identifier' || c.type === 'identifier' || c.type === 'name' || c.type === 'constant'
+    );
+  if (!nameNode) return null;
+  const label = CONTAINER_TYPE_TO_LABEL[node.type] || 'Class';
+  return generateId(label, `${filePath}:${nameNode.text}`);
+};
+
 /** Walk up AST to find enclosing class/struct/interface/impl, return its generateId or null.
  *  For Go method_declaration nodes, extracts receiver type (e.g. `func (u *User) Save()` → User struct). */
 export const findEnclosingClassId = (node: any, filePath: string): string | null => {
   let current = node.parent;
   while (current) {
-    // Go: method_declaration has a receiver parameter with the struct type
-    if (current.type === 'method_declaration') {
-      const receiver = current.childForFieldName?.('receiver');
-      if (receiver) {
-        // receiver is a parameter_list: (u *User) or (u User)
-        const paramDecl = receiver.namedChildren?.find?.((c: any) => c.type === 'parameter_declaration');
-        if (paramDecl) {
-          const typeNode = paramDecl.childForFieldName?.('type');
-          if (typeNode) {
-            // Unwrap pointer_type (*User → User)
-            const inner = typeNode.type === 'pointer_type' ? typeNode.firstNamedChild : typeNode;
-            if (inner && (inner.type === 'type_identifier' || inner.type === 'identifier')) {
-              return generateId('Struct', `${filePath}:${inner.text}`);
-            }
-          }
-        }
-      }
-    }
-    if (CLASS_CONTAINER_TYPES.has(current.type)) {
-      // Rust impl_item: for `impl Trait for Struct {}`, pick the type after `for`
-      if (current.type === 'impl_item') {
-        const children = current.children ?? [];
-        const forIdx = children.findIndex((c: any) => c.text === 'for');
-        if (forIdx !== -1) {
-          const nameNode = children.slice(forIdx + 1).find((c: any) =>
-            c.type === 'type_identifier' || c.type === 'identifier'
-          );
-          if (nameNode) {
-            return generateId('Impl', `${filePath}:${nameNode.text}`);
-          }
-        }
-        // Fall through: plain `impl Struct {}` — use first type_identifier below
-      }
-      const nameNode = current.childForFieldName?.('name')
-        ?? current.children?.find((c: any) =>
-          c.type === 'type_identifier' || c.type === 'identifier' || c.type === 'name' || c.type === 'constant'
-        );
-      if (nameNode) {
-        const label = CONTAINER_TYPE_TO_LABEL[current.type] || 'Class';
-        return generateId(label, `${filePath}:${nameNode.text}`);
-      }
-    }
+    const ownerId = findContainerIdFromNode(current, filePath);
+    if (ownerId) return ownerId;
     current = current.parent;
   }
   return null;
+};
+
+/** Walk up from a callable definition and find a directly owning container.
+ * Stops at the first intervening function boundary, so nested local functions
+ * are not treated as methods of the surrounding class. */
+export const findDirectEnclosingClassId = (definitionNode: any, filePath: string): string | null => {
+  let current = definitionNode.parent;
+  while (current) {
+    if (FUNCTION_NODE_TYPES.has(current.type)) return null;
+    const ownerId = findContainerIdFromNode(current, filePath);
+    if (ownerId) return ownerId;
+    current = current.parent;
+  }
+  return null;
+};
+
+/** Normalize Python callable definitions so directly class-owned function_definition
+ * nodes become Methods with owner-qualified identity, while nested local functions
+ * remain plain Function nodes with no owner. */
+export const normalizePythonCallableOwnership = (
+  label: string,
+  definitionNode: SyntaxNode | null,
+  filePath: string,
+  language: SupportedLanguages,
+): { label: string; ownerId: string | null; ownerQualifiedId: boolean } => {
+  if (language !== SupportedLanguages.Python || !definitionNode || definitionNode.type !== 'function_definition') {
+    return {
+      label,
+      ownerId: definitionNode && (label === 'Method' || label === 'Constructor' || label === 'Property' || label === 'Function')
+        ? findEnclosingClassId(definitionNode, filePath)
+        : null,
+      ownerQualifiedId: false,
+    };
+  }
+
+  const directOwnerId = findDirectEnclosingClassId(definitionNode, filePath);
+  if (directOwnerId) {
+    return { label: 'Method', ownerId: directOwnerId, ownerQualifiedId: true };
+  }
+
+  return { label: 'Function', ownerId: null, ownerQualifiedId: false };
+};
+
+/** Generate a symbol id for a definition. Owner-qualified ids are used only when
+ * a language-specific normalization step requires same-file same-name callables
+ * to stay distinct (currently Python class-owned methods). */
+export const generateDefinitionNodeId = (
+  label: string,
+  filePath: string,
+  name: string,
+  ownerId?: string | null,
+  ownerQualified = false,
+): string => {
+  if (ownerQualified && ownerId) {
+    return generateId(label, `${ownerId}:${name}`);
+  }
+  return generateId(label, `${filePath}:${name}`);
 };
 
 /**

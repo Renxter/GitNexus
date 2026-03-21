@@ -44,6 +44,8 @@ export interface TypeEnvironment {
   lookup(varName: string, callNode: SyntaxNode): string | undefined;
   /** Unverified cross-file constructor bindings for SymbolTable verification. */
   readonly constructorBindings: readonly ConstructorBinding[];
+  /** Unverified class-member callable bindings (for example Python `self.encoder = Encoder()`). */
+  readonly memberBindings: readonly ClassMemberBinding[];
   /** Raw per-scope type bindings — for testing and debugging. */
   readonly env: TypeEnv;
 }
@@ -375,6 +377,7 @@ export const buildTypeEnv = (
   const classNames = createClassNameLookup(localClassNames, symbolTable);
   const config = typeConfigs[language];
   const bindings: ConstructorBinding[] = [];
+  const memberBindings: ClassMemberBinding[] = [];
 
   // Pre-compute combined set of node types that need extractTypeBinding.
   // Single Set.has() replaces 3 separate checks per node in walk().
@@ -431,7 +434,8 @@ export const buildTypeEnv = (
             fallbackName = child;
           }
           if (!fallbackType && (child.type === 'user_type' || child.type === 'type_identifier'
-            || child.type === 'generic_type' || child.type === 'parameterized_type')) {
+            || child.type === 'generic_type' || child.type === 'parameterized_type'
+            || child.type === 'type')) {
             fallbackType = child;
           }
         }
@@ -597,6 +601,21 @@ export const buildTypeEnv = (
       }
     }
 
+    if (config.scanMemberBinding && scope.startsWith('__init__@')) {
+      const result = config.scanMemberBinding(node);
+      if (result) {
+        const ownerClassName = findEnclosingClassName(node);
+        if (ownerClassName) {
+          memberBindings.push({
+            scope,
+            ownerClassName,
+            memberName: result.memberName,
+            calleeName: result.calleeName,
+          });
+        }
+      }
+    }
+
     // Recurse into children
     for (let i = 0; i < node.childCount; i++) {
       const child = node.child(i);
@@ -623,6 +642,7 @@ export const buildTypeEnv = (
   return {
     lookup: (varName, callNode) => lookupInEnv(env, varName, callNode, patternOverrides),
     constructorBindings: bindings,
+    memberBindings,
     env,
   };
 };
@@ -641,6 +661,17 @@ export interface ConstructorBinding {
   calleeName: string;
   /** Enclosing class name when callee is a method on a known receiver (e.g. $this) */
   receiverClassName?: string;
+}
+
+export interface ClassMemberBinding {
+  /** Function scope key (currently expected to be __init__@...) */
+  scope: string;
+  /** Name of the enclosing class that owns the member. */
+  ownerClassName: string;
+  /** Member/property name assigned on the owner class. */
+  memberName: string;
+  /** Name of the callee or factory assigned to the member. */
+  calleeName: string;
 }
 
 

@@ -61,6 +61,34 @@ describe('SymbolTable', () => {
     });
   });
 
+  describe('lookupOwned', () => {
+    it('finds a class-owned method by file path, owner, and name', () => {
+      table.add('src/model.py', 'ToyModel', 'Class:src/model.py:ToyModel', 'Class');
+      table.add('src/model.py', 'forward', 'Method:src/model.py:ToyModel:forward', 'Method', {
+        ownerId: 'Class:src/model.py:ToyModel',
+      });
+
+      expect(table.lookupOwned('src/model.py', 'Class:src/model.py:ToyModel', 'forward'))
+        .toBe('Method:src/model.py:ToyModel:forward');
+    });
+
+    it('keeps same-name methods distinct across owners in the same file', () => {
+      table.add('src/model.py', 'Encoder', 'Class:src/model.py:Encoder', 'Class');
+      table.add('src/model.py', 'Decoder', 'Class:src/model.py:Decoder', 'Class');
+      table.add('src/model.py', 'forward', 'Method:src/model.py:Encoder:forward', 'Method', {
+        ownerId: 'Class:src/model.py:Encoder',
+      });
+      table.add('src/model.py', 'forward', 'Method:src/model.py:Decoder:forward', 'Method', {
+        ownerId: 'Class:src/model.py:Decoder',
+      });
+
+      expect(table.lookupOwned('src/model.py', 'Class:src/model.py:Encoder', 'forward'))
+        .toBe('Method:src/model.py:Encoder:forward');
+      expect(table.lookupOwned('src/model.py', 'Class:src/model.py:Decoder', 'forward'))
+        .toBe('Method:src/model.py:Decoder:forward');
+    });
+  });
+
   describe('lookupFuzzy', () => {
     it('finds all definitions of a symbol across files', () => {
       table.add('src/a.ts', 'render', 'func:a:render', 'Function');

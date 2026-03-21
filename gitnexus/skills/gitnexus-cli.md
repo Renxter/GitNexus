@@ -24,6 +24,8 @@ Run from the project root. This parses all source files, builds the knowledge gr
 
 **When to run:** First time in a project, after major code changes, or when `gitnexus://repo/{name}/context` reports the index is stale. In Claude Code, a PostToolUse hook runs `analyze` automatically after `git commit` and `git merge`, preserving embeddings if previously generated.
 
+> Upgrading to the Python owner-qualified method IDs requires a full reindex. Run `npx gitnexus analyze --force`, and include `--embeddings` if the repo already had embeddings enabled.
+
 ### status — Check index freshness
 
 ```bash

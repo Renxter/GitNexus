@@ -7,6 +7,7 @@ import { TIER_CONFIDENCE, type ResolutionTier } from './resolution-context.js';
 import { isLanguageAvailable, loadParser, loadLanguage } from '../tree-sitter/parser-loader.js';
 import { LANGUAGE_QUERIES } from './tree-sitter-queries.js';
 import { generateId } from '../../lib/utils.js';
+import { SupportedLanguages } from '../../config/supported-languages.js';
 import {
   getLanguageFromFilename,
   isVerboseIngestionEnabled,
@@ -22,9 +23,11 @@ import {
   CALL_EXPRESSION_TYPES,
   MAX_CHAIN_DEPTH,
   extractCallChain,
+  normalizePythonCallableOwnership,
+  generateDefinitionNodeId,
 } from './utils.js';
 import { buildTypeEnv } from './type-env.js';
-import type { ConstructorBinding } from './type-env.js';
+import type { ConstructorBinding, ClassMemberBinding } from './type-env.js';
 import { getTreeSitterBufferSize } from './constants.js';
 import type { ExtractedCall, ExtractedHeritage, ExtractedRoute, FileConstructorBindings } from './workers/parse-worker.js';
 import { callRouters } from './call-routing.js';
@@ -45,12 +48,19 @@ const findEnclosingFunction = (
       const { funcName, label } = extractFunctionName(current);
 
       if (funcName) {
+        const language = getLanguageFromFilename(filePath);
+        const ownership = normalizePythonCallableOwnership(label, current, filePath, language ?? SupportedLanguages.JavaScript);
+        if (ownership.ownerId) {
+          const owned = ctx.symbols.lookupOwnedFull(filePath, ownership.ownerId, funcName);
+          if (owned) return owned.nodeId;
+        }
+
         const resolved = ctx.resolve(funcName, filePath);
         if (resolved?.tier === 'same-file' && resolved.candidates.length > 0) {
           return resolved.candidates[0].nodeId;
         }
 
-        return generateId(label, `${filePath}:${funcName}`);
+        return generateDefinitionNodeId(ownership.label, filePath, funcName, ownership.ownerId, ownership.ownerQualifiedId);
       }
     }
     current = current.parent;
@@ -72,46 +82,33 @@ const verifyConstructorBindings = (
   const verified = new Map<string, string>();
 
   for (const { scope, varName, calleeName, receiverClassName } of bindings) {
-    const tiered = ctx.resolve(calleeName, filePath);
-    const isClass = tiered?.candidates.some(def => def.type === 'Class') ?? false;
+    const typeName = resolveBindingTypeName(calleeName, filePath, ctx, receiverClassName, graph);
+    if (typeName) {
+      verified.set(receiverKey(scope, varName), typeName);
+    }
+  }
 
-    if (isClass) {
-      verified.set(receiverKey(scope, varName), calleeName);
-    } else {
-      let callableDefs = tiered?.candidates.filter(d =>
-        d.type === 'Function' || d.type === 'Method'
-      );
+  return verified;
+};
 
-      // When receiver class is known (e.g. $this->method() in PHP), narrow
-      // candidates to methods owned by that class to avoid false disambiguation failures.
-      if (callableDefs && callableDefs.length > 1 && receiverClassName) {
-        if (graph) {
-          // Worker path: use graph.getNode (fast, already in-memory)
-          const narrowed = callableDefs.filter(d => {
-            if (!d.ownerId) return false;
-            const owner = graph.getNode(d.ownerId);
-            return owner?.properties.name === receiverClassName;
-          });
-          if (narrowed.length > 0) callableDefs = narrowed;
-        } else {
-          // Sequential path: use ctx.resolve (no graph available)
-          const classResolved = ctx.resolve(receiverClassName, filePath);
-          if (classResolved && classResolved.candidates.length > 0) {
-            const classNodeIds = new Set(classResolved.candidates.map(c => c.nodeId));
-            const narrowed = callableDefs.filter(d =>
-              d.ownerId && classNodeIds.has(d.ownerId)
-            );
-            if (narrowed.length > 0) callableDefs = narrowed;
-          }
-        }
-      }
+const verifyMemberBindings = (
+  bindings: readonly ClassMemberBinding[],
+  filePath: string,
+  ctx: ResolutionContext,
+  graph?: KnowledgeGraph,
+): Map<string, string> => {
+  const verified = new Map<string, string>();
 
-      if (callableDefs && callableDefs.length === 1 && callableDefs[0].returnType) {
-        const typeName = extractReturnTypeName(callableDefs[0].returnType);
-        if (typeName) {
-          verified.set(receiverKey(scope, varName), typeName);
-        }
-      }
+  for (const { ownerClassName, memberName, calleeName } of bindings) {
+    const ownerResolved = ctx.resolve(ownerClassName, filePath);
+    if (!ownerResolved || ownerResolved.candidates.length === 0) continue;
+
+    const typeName = resolveBindingTypeName(calleeName, filePath, ctx, undefined, graph);
+    if (!typeName) continue;
+
+    for (const ownerDef of ownerResolved.candidates) {
+      if (ownerDef.type !== 'Class' && ownerDef.type !== 'Struct' && ownerDef.type !== 'Record') continue;
+      verified.set(memberKey(ownerDef.nodeId, memberName), typeName);
     }
   }
 
@@ -176,6 +173,9 @@ export const processCalls = async (
 
     const verifiedReceivers = typeEnv && typeEnv.constructorBindings.length > 0
       ? verifyConstructorBindings(typeEnv.constructorBindings, file.path, ctx)
+      : new Map<string, string>();
+    const verifiedMembers = typeEnv && typeEnv.memberBindings.length > 0
+      ? verifyMemberBindings(typeEnv.memberBindings, file.path, ctx)
       : new Map<string, string>();
 
     ctx.enableCache(file.path);
@@ -253,6 +253,7 @@ export const processCalls = async (
       const callForm = inferCallForm(callNode, nameNode);
       const receiverName = callForm === 'member' ? extractReceiverName(nameNode) : undefined;
       let receiverTypeName = receiverName && typeEnv ? typeEnv.lookup(receiverName, callNode) : undefined;
+      let callableTypeName: string | undefined;
       // Fall back to verified constructor bindings for return type inference
       if (!receiverTypeName && receiverName && verifiedReceivers.size > 0) {
         const enclosingFunc = findEnclosingFunction(callNode, file.path, ctx);
@@ -300,11 +301,29 @@ export const processCalls = async (
         }
       }
 
+      if (callForm === 'free') {
+        callableTypeName = typeEnv ? typeEnv.lookup(calledName, callNode) : undefined;
+        if (!callableTypeName && verifiedReceivers.size > 0) {
+          const enclosingFunc = findEnclosingFunction(callNode, file.path, ctx);
+          const funcName = enclosingFunc ? extractFuncNameFromSourceId(enclosingFunc) : '';
+          callableTypeName = lookupReceiverType(verifiedReceivers, funcName, calledName);
+        }
+      } else if (
+        language === SupportedLanguages.Python &&
+        callForm === 'member' &&
+        receiverName === 'self' &&
+        receiverTypeName &&
+        verifiedMembers.size > 0
+      ) {
+        callableTypeName = lookupMemberCallableType(verifiedMembers, receiverTypeName, calledName, file.path, ctx);
+      }
+
       const resolved = resolveCallTarget({
         calledName,
         argCount: countCallArguments(callNode),
         callForm,
         receiverTypeName,
+        callableTypeName,
       }, file.path, ctx);
 
       if (!resolved) return;
@@ -395,6 +414,88 @@ const toResolveResult = (
   reason: tier === 'same-file' ? 'same-file' : tier === 'import-scoped' ? 'import-resolved' : 'global',
 });
 
+const BINDABLE_OWNER_TYPES = new Set(['Class', 'Struct', 'Record']);
+const CALLABLE_OBJECT_ENTRYPOINTS = ['forward', '__call__'] as const;
+
+const resolveBindingTypeName = (
+  calleeName: string,
+  filePath: string,
+  ctx: ResolutionContext,
+  receiverClassName?: string,
+  graph?: KnowledgeGraph,
+): string | undefined => {
+  const tiered = ctx.resolve(calleeName, filePath);
+  const classLike = tiered?.candidates.filter(def => BINDABLE_OWNER_TYPES.has(def.type)) ?? [];
+  if (classLike.length === 1) {
+    return calleeName;
+  }
+  if (classLike.length > 1) return undefined;
+
+  let callableDefs = tiered?.candidates.filter(d =>
+    d.type === 'Function' || d.type === 'Method'
+  );
+
+  if (callableDefs && callableDefs.length > 1 && receiverClassName) {
+    if (graph) {
+      const narrowed = callableDefs.filter(d => {
+        if (!d.ownerId) return false;
+        const owner = graph.getNode(d.ownerId);
+        return owner?.properties.name === receiverClassName;
+      });
+      if (narrowed.length > 0) callableDefs = narrowed;
+    } else {
+      const classResolved = ctx.resolve(receiverClassName, filePath);
+      if (classResolved && classResolved.candidates.length > 0) {
+        const classNodeIds = new Set(classResolved.candidates.map(c => c.nodeId));
+        const narrowed = callableDefs.filter(d =>
+          d.ownerId && classNodeIds.has(d.ownerId)
+        );
+        if (narrowed.length > 0) callableDefs = narrowed;
+      }
+    }
+  }
+
+  if (callableDefs && callableDefs.length === 1 && callableDefs[0].returnType) {
+    return extractReturnTypeName(callableDefs[0].returnType);
+  }
+
+  return undefined;
+};
+
+const resolveCallableObjectTarget = (
+  callableTypeName: string | undefined,
+  currentFile: string,
+  ctx: ResolutionContext,
+): ResolveResult | null => {
+  if (!callableTypeName) return null;
+
+  const typeResolved = ctx.resolve(callableTypeName, currentFile);
+  if (!typeResolved || typeResolved.candidates.length === 0) return null;
+
+  const owners = typeResolved.candidates.filter(def => BINDABLE_OWNER_TYPES.has(def.type));
+  if (owners.length === 0) return null;
+
+  for (const methodName of CALLABLE_OBJECT_ENTRYPOINTS) {
+    const matches = new Map<string, SymbolDefinition>();
+
+    for (const owner of owners) {
+      const owned = ctx.symbols.lookupOwnedFull(owner.filePath, owner.nodeId, methodName);
+      if (owned) {
+        matches.set(owned.nodeId, owned);
+      }
+    }
+
+    if (matches.size === 1) {
+      return toResolveResult([...matches.values()][0], typeResolved.tier);
+    }
+    if (matches.size > 1) {
+      return null;
+    }
+  }
+
+  return null;
+};
+
 /**
  * Resolve a chain of intermediate method calls to find the receiver type for a
  * final member call.  Called when the receiver of a call is itself a call
@@ -446,12 +547,12 @@ function resolveChainedReceiver(
  * If filtering still leaves multiple candidates, refuse to emit a CALLS edge.
  */
 const resolveCallTarget = (
-  call: Pick<ExtractedCall, 'calledName' | 'argCount' | 'callForm' | 'receiverTypeName'>,
+  call: Pick<ExtractedCall, 'calledName' | 'argCount' | 'callForm' | 'receiverTypeName' | 'callableTypeName'>,
   currentFile: string,
   ctx: ResolutionContext,
 ): ResolveResult | null => {
   const tiered = ctx.resolve(call.calledName, currentFile);
-  if (!tiered) return null;
+  if (!tiered) return resolveCallableObjectTarget(call.callableTypeName, currentFile, ctx);
 
   const filteredCandidates = filterCallableCandidates(tiered.candidates, call.argCount, call.callForm);
 
@@ -493,7 +594,9 @@ const resolveCallTarget = (
     }
   }
 
-  if (filteredCandidates.length !== 1) return null;
+  if (filteredCandidates.length !== 1) {
+    return resolveCallableObjectTarget(call.callableTypeName, currentFile, ctx);
+  }
 
   return toResolveResult(filteredCandidates[0], tiered.tier);
 };
@@ -664,6 +767,9 @@ const extractFuncNameFromSourceId = (sourceId: string): string => {
 const receiverKey = (scope: string, varName: string): string =>
   `${scope}\0${varName}`;
 
+const memberKey = (ownerId: string, memberName: string): string =>
+  `${ownerId}\0${memberName}`;
+
 /**
  * Look up a receiver type from a verified receiver map.
  * The map is keyed by `scope\0varName` (full scope with @startIndex).
@@ -709,6 +815,33 @@ const lookupReceiverType = (
   return map.get(fileLevelKey);
 };
 
+const lookupMemberCallableType = (
+  map: Map<string, string>,
+  ownerTypeName: string,
+  memberName: string,
+  currentFile: string,
+  ctx: ResolutionContext,
+): string | undefined => {
+  const ownerResolved = ctx.resolve(ownerTypeName, currentFile);
+  if (!ownerResolved || ownerResolved.candidates.length === 0) return undefined;
+
+  let found: string | undefined;
+  let ambiguous = false;
+
+  for (const owner of ownerResolved.candidates) {
+    const candidateType = map.get(memberKey(owner.nodeId, memberName));
+    if (!candidateType) continue;
+    if (found === undefined) {
+      found = candidateType;
+    } else if (found !== candidateType) {
+      ambiguous = true;
+      break;
+    }
+  }
+
+  return ambiguous ? undefined : found;
+};
+
 /**
  * Fast path: resolve pre-extracted call sites from workers.
  * No AST parsing — workers already extracted calledName + sourceId.
@@ -724,11 +857,18 @@ export const processCallsFromExtracted = async (
   // The scope dimension prevents collisions when two functions in the same file
   // have same-named locals pointing to different constructor types.
   const fileReceiverTypes = new Map<string, Map<string, string>>();
+  const fileMemberTypes = new Map<string, Map<string, string>>();
   if (constructorBindings) {
-    for (const { filePath, bindings } of constructorBindings) {
+    for (const { filePath, bindings, memberBindings } of constructorBindings) {
       const verified = verifyConstructorBindings(bindings, filePath, ctx, graph);
       if (verified.size > 0) {
         fileReceiverTypes.set(filePath, verified);
+      }
+      if (memberBindings && memberBindings.length > 0) {
+        const verifiedMembers = verifyMemberBindings(memberBindings, filePath, ctx, graph);
+        if (verifiedMembers.size > 0) {
+          fileMemberTypes.set(filePath, verifiedMembers);
+        }
       }
     }
   }
@@ -751,6 +891,7 @@ export const processCallsFromExtracted = async (
 
     ctx.enableCache(filePath);
     const receiverMap = fileReceiverTypes.get(filePath);
+    const memberMap = fileMemberTypes.get(filePath);
 
     for (const call of calls) {
       let effectiveCall = call;
@@ -764,6 +905,15 @@ export const processCallsFromExtracted = async (
         }
       }
 
+      // Step 1a: resolve free-call callable object types (e.g. model(inputs))
+      if (!effectiveCall.callableTypeName && effectiveCall.callForm === 'free' && receiverMap) {
+        const callFuncName = extractFuncNameFromSourceId(effectiveCall.sourceId);
+        const resolvedType = lookupReceiverType(receiverMap, callFuncName, effectiveCall.calledName);
+        if (resolvedType) {
+          effectiveCall = { ...effectiveCall, callableTypeName: resolvedType };
+        }
+      }
+
       // Step 1b: class-as-receiver for static method calls (e.g. UserService.find_user())
       if (!effectiveCall.receiverTypeName && effectiveCall.receiverName && effectiveCall.callForm === 'member') {
         const typeResolved = ctx.resolve(effectiveCall.receiverName, effectiveCall.filePath);
@@ -771,6 +921,26 @@ export const processCallsFromExtracted = async (
           d => d.type === 'Class' || d.type === 'Interface' || d.type === 'Struct' || d.type === 'Enum',
         )) {
           effectiveCall = { ...effectiveCall, receiverTypeName: effectiveCall.receiverName };
+        }
+      }
+
+      // Step 1c: resolve self-bound callable members (e.g. self.encoder(x) -> Encoder.forward)
+      if (
+        !effectiveCall.callableTypeName &&
+        effectiveCall.callForm === 'member' &&
+        effectiveCall.receiverName === 'self' &&
+        effectiveCall.receiverTypeName &&
+        memberMap
+      ) {
+        const memberType = lookupMemberCallableType(
+          memberMap,
+          effectiveCall.receiverTypeName,
+          effectiveCall.calledName,
+          effectiveCall.filePath,
+          ctx,
+        );
+        if (memberType) {
+          effectiveCall = { ...effectiveCall, callableTypeName: memberType };
         }
       }
 

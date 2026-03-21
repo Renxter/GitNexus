@@ -355,7 +355,8 @@ describe('buildTypeEnv', () => {
     it('extracts type from function parameters', () => {
       const tree = parse('def process(user: User, repo: Repository): pass', Python);
       const { env } = buildTypeEnv(tree, 'python');
-      // Python uses typed_parameter nodes, check if they match
+      expect(flatGet(env, 'user')).toBe('User');
+      expect(flatGet(env, 'repo')).toBe('Repository');
     });
 
     it('extracts type from class-level annotation with default value', () => {
@@ -1906,6 +1907,39 @@ def main():
       expect(constructorBindings.length).toBe(1);
       expect(constructorBindings[0].varName).toBe('user');
       expect(constructorBindings[0].calleeName).toBe('SomeClass');
+    });
+
+    it('returns member bindings for self-bound constructors inside __init__', () => {
+      const tree = parse(`
+class ToyModel:
+    def __init__(self):
+        self.encoder = Encoder()
+        self.decoder = build_decoder()
+`, Python);
+      const { memberBindings } = buildTypeEnv(tree, 'python');
+      expect(memberBindings).toHaveLength(2);
+      expect(memberBindings).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          ownerClassName: 'ToyModel',
+          memberName: 'encoder',
+          calleeName: 'Encoder',
+        }),
+        expect.objectContaining({
+          ownerClassName: 'ToyModel',
+          memberName: 'decoder',
+          calleeName: 'build_decoder',
+        }),
+      ]));
+    });
+
+    it('ignores self-bound constructors outside __init__ for member bindings', () => {
+      const tree = parse(`
+class ToyModel:
+    def setup(self):
+        self.encoder = Encoder()
+`, Python);
+      const { memberBindings } = buildTypeEnv(tree, 'python');
+      expect(memberBindings).toEqual([]);
     });
 
     it('returns empty bindings for language without scanner (Go)', () => {

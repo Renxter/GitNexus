@@ -8,6 +8,14 @@ import {
   runPipelineFromRepo, type PipelineResult,
 } from './helpers.js';
 
+const getCallableNodes = (result: PipelineResult): string[] => (
+  [...getNodesByLabel(result, 'Function'), ...getNodesByLabel(result, 'Method')].sort()
+);
+
+const countCallableNodes = (result: PipelineResult, name: string): number => (
+  getCallableNodes(result).filter(nodeName => nodeName === name).length
+);
+
 // ---------------------------------------------------------------------------
 // Heritage: relative imports + class inheritance
 // ---------------------------------------------------------------------------
@@ -22,9 +30,10 @@ describe('Python relative import & heritage resolution', () => {
     );
   }, 60000);
 
-  it('detects exactly 3 classes and 5 functions', () => {
+  it('detects classes, top-level functions, and class-owned methods separately', () => {
     expect(getNodesByLabel(result, 'Class')).toEqual(['AuthService', 'BaseModel', 'User']);
-    expect(getNodesByLabel(result, 'Function')).toEqual(['authenticate', 'get_name', 'process_model', 'save', 'validate']);
+    expect(getNodesByLabel(result, 'Function')).toEqual(['process_model']);
+    expect(getNodesByLabel(result, 'Method')).toEqual(['authenticate', 'get_name', 'save', 'validate']);
   });
 
   it('emits exactly 1 EXTENDS edge: User → BaseModel', () => {
@@ -148,10 +157,9 @@ describe('Python member-call resolution', () => {
     expect(saveCall!.targetFilePath).toBe('user.py');
   });
 
-  it('detects User class and save function (Python methods are Function nodes)', () => {
+  it('detects User class and save method', () => {
     expect(getNodesByLabel(result, 'Class')).toContain('User');
-    // Python tree-sitter captures all function_definitions as Function, including methods
-    expect(getNodesByLabel(result, 'Function')).toContain('save');
+    expect(getNodesByLabel(result, 'Method')).toContain('save');
   });
 });
 
@@ -169,12 +177,10 @@ describe('Python receiver-constrained resolution', () => {
     );
   }, 60000);
 
-  it('detects User and Repo classes, both with save functions', () => {
+  it('detects User and Repo classes, both with save methods', () => {
     expect(getNodesByLabel(result, 'Class')).toContain('User');
     expect(getNodesByLabel(result, 'Class')).toContain('Repo');
-    // Python tree-sitter captures all function_definitions as Function
-    const saveFns = getNodesByLabel(result, 'Function').filter(m => m === 'save');
-    expect(saveFns.length).toBe(2);
+    expect(countCallableNodes(result, 'save')).toBe(2);
   });
 
   it('resolves user.save() to User.save and repo.save() to Repo.save via receiver typing', () => {
@@ -394,8 +400,7 @@ describe('Python constructor-inferred type resolution', () => {
   it('detects User and Repo classes, both with save methods', () => {
     expect(getNodesByLabel(result, 'Class')).toContain('User');
     expect(getNodesByLabel(result, 'Class')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter(m => m === 'save');
-    expect(saveFns.length).toBe(2);
+    expect(countCallableNodes(result, 'save')).toBe(2);
   });
 
   it('resolves user.save() to models/user.py via constructor-inferred type', () => {
@@ -435,9 +440,9 @@ describe('Python constructor-call resolution', () => {
 
   it('detects User class with __init__ and save methods', () => {
     expect(getNodesByLabel(result, 'Class')).toContain('User');
-    expect(getNodesByLabel(result, 'Function')).toContain('__init__');
-    expect(getNodesByLabel(result, 'Function')).toContain('save');
     expect(getNodesByLabel(result, 'Function')).toContain('process');
+    expect(getNodesByLabel(result, 'Method')).toContain('__init__');
+    expect(getNodesByLabel(result, 'Method')).toContain('save');
   });
 
   it('resolves import from app.py to models.py', () => {
@@ -477,10 +482,9 @@ describe('Python self resolution', () => {
     );
   }, 60000);
 
-  it('detects User and Repo classes, each with a save function', () => {
+  it('detects User and Repo classes, each with a save method', () => {
     expect(getNodesByLabel(result, 'Class')).toEqual(['Repo', 'User']);
-    const saveFns = getNodesByLabel(result, 'Function').filter(m => m === 'save');
-    expect(saveFns.length).toBe(2);
+    expect(countCallableNodes(result, 'save')).toBe(2);
   });
 
   it('resolves self.save() inside User.process to User.save, not Repo.save', () => {
@@ -597,8 +601,8 @@ describe('Python walrus operator type inference', () => {
 
   it('detects User class with save and greet methods', () => {
     expect(getNodesByLabel(result, 'Class')).toContain('User');
-    expect(getNodesByLabel(result, 'Function')).toContain('save');
-    expect(getNodesByLabel(result, 'Function')).toContain('greet');
+    expect(getNodesByLabel(result, 'Method')).toContain('save');
+    expect(getNodesByLabel(result, 'Method')).toContain('greet');
   });
 
   it('resolves user.save() via walrus operator constructor inference', () => {
@@ -626,8 +630,7 @@ describe('Python class-level annotation resolution', () => {
   it('detects User and Repo classes, both with save methods', () => {
     expect(getNodesByLabel(result, 'Class')).toContain('User');
     expect(getNodesByLabel(result, 'Class')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter(m => m === 'save');
-    expect(saveFns.length).toBe(2);
+    expect(countCallableNodes(result, 'save')).toBe(2);
   });
 
   it('resolves active_user.save() to User.save via file-level annotation', () => {
@@ -742,16 +745,89 @@ describe('Python static/classmethod class resolution (issue #289)', () => {
   });
 
   it('resolves find_user() via class-as-receiver for static method calls', () => {
-    // UserService.find_user() and AdminService.find_user() are both resolved because
-    // the class name (UserService / AdminService) is used as the receiver type for
-    // disambiguation. Both find_user methods share the same nodeId (same file, same name)
-    // so exactly 1 CALLS edge is emitted — which is correct (not ambiguous, not missing).
+    // With owner-qualified Python method IDs, the two class-owned find_user methods no
+    // longer collapse into a single graph node. Both class-receiver calls should resolve.
     const calls = getRelationships(result, 'CALLS');
     const findCalls = calls.filter(c =>
       c.target === 'find_user' && c.source === 'process',
     );
-    expect(findCalls.length).toBe(1);
-    expect(findCalls[0].targetFilePath).toContain('service.py');
+    expect(findCalls.length).toBe(2);
+    expect(new Set(findCalls.map(c => c.rel.targetId)).size).toBe(2);
+    expect(findCalls.every(c => c.targetFilePath.includes('service.py'))).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Callable-object resolution: model(x), self.encoder(x), self.projector(x)
+// ---------------------------------------------------------------------------
+
+describe('Python callable-object resolution and process participation', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'python-callable-objects'),
+      () => {},
+    );
+  }, 60000);
+
+  it('keeps same-file forward methods distinct and class-owned', () => {
+    expect(getNodesByLabel(result, 'Class')).toEqual(['Decoder', 'Encoder', 'Projector', 'ToyModel']);
+    expect(getNodesByLabel(result, 'Function')).toEqual(['build_decoder', 'run_step', 'train_step']);
+    expect(countCallableNodes(result, 'forward')).toBe(3);
+    expect(getNodesByLabel(result, 'Method')).toContain('__call__');
+    expect(getNodesByLabel(result, 'Method')).toContain('__init__');
+  });
+
+  it('resolves model(values) to ToyModel.forward via typed local callable object', () => {
+    const calls = getRelationships(result, 'CALLS');
+    const trainCall = calls.find(c =>
+      c.source === 'train_step' &&
+      c.target === 'forward' &&
+      c.targetFilePath === 'model.py',
+    );
+    const typedParamCall = calls.find(c =>
+      c.source === 'run_step' &&
+      c.target === 'forward' &&
+      c.targetFilePath === 'model.py',
+    );
+    expect(trainCall).toBeDefined();
+    expect(trainCall!.targetLabel).toBe('Method');
+    expect(typedParamCall).toBeDefined();
+  });
+
+  it('resolves self-bound callable attributes to forward and __call__', () => {
+    const calls = getRelationships(result, 'CALLS');
+    const nestedForwardCalls = calls.filter(c =>
+      c.source === 'forward' &&
+      c.target === 'forward' &&
+      c.targetFilePath === 'model.py',
+    );
+    const projectorCall = calls.find(c =>
+      c.source === 'forward' &&
+      c.target === '__call__' &&
+      c.targetFilePath === 'model.py',
+    );
+
+    expect(nestedForwardCalls.length).toBe(2);
+    expect(new Set(nestedForwardCalls.map(c => c.rel.targetId)).size).toBe(2);
+    expect(projectorCall).toBeDefined();
+  });
+
+  it('surfaces a process that contains both train_step and model forward logic', () => {
+    const steps = getRelationships(result, 'STEP_IN_PROCESS');
+    const trainProcessIds = new Set(
+      steps.filter(step => step.source === 'train_step').map(step => step.rel.targetId),
+    );
+    const forwardProcessIds = new Set(
+      steps
+        .filter(step => step.source === 'forward' && step.sourceFilePath === 'model.py')
+        .map(step => step.rel.targetId),
+    );
+
+    expect(trainProcessIds.size).toBeGreaterThan(0);
+    expect(forwardProcessIds.size).toBeGreaterThan(0);
+    expect([...trainProcessIds].some(id => forwardProcessIds.has(id))).toBe(true);
   });
 });
 
@@ -770,11 +846,10 @@ describe('Python nullable receiver resolution', () => {
     );
   }, 60000);
 
-  it('detects User and Repo classes, both with save functions', () => {
+  it('detects User and Repo classes, both with save methods', () => {
     expect(getNodesByLabel(result, 'Class')).toContain('User');
     expect(getNodesByLabel(result, 'Class')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter(m => m === 'save');
-    expect(saveFns.length).toBe(2);
+    expect(countCallableNodes(result, 'save')).toBe(2);
   });
 
   it('resolves user.save() to User.save via nullable receiver typing', () => {
@@ -826,8 +901,7 @@ describe('Python assignment chain propagation', () => {
   it('detects User and Repo classes each with a save method', () => {
     expect(getNodesByLabel(result, 'Class')).toContain('User');
     expect(getNodesByLabel(result, 'Class')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter(m => m === 'save');
-    expect(saveFns.length).toBe(2);
+    expect(countCallableNodes(result, 'save')).toBe(2);
   });
 
   it('resolves alias.save() to User#save via assignment chain', () => {
@@ -891,8 +965,7 @@ describe('Python nullable (User | None) + assignment chain combined', () => {
   it('detects User and Repo classes each with a save method', () => {
     expect(getNodesByLabel(result, 'Class')).toContain('User');
     expect(getNodesByLabel(result, 'Class')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter(m => m === 'save');
-    expect(saveFns.length).toBe(2);
+    expect(countCallableNodes(result, 'save')).toBe(2);
   });
 
   it('resolves alias.save() to User#save when source is User | None', () => {
@@ -944,11 +1017,10 @@ describe('Python walrus operator (:=) assignment chain', () => {
     );
   }, 60000);
 
-  it('detects User and Repo classes each with a save function', () => {
+  it('detects User and Repo classes each with a save method', () => {
     expect(getNodesByLabel(result, 'Class')).toContain('User');
     expect(getNodesByLabel(result, 'Class')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter(m => m === 'save');
-    expect(saveFns.length).toBe(2);
+    expect(countCallableNodes(result, 'save')).toBe(2);
   });
 
   it('resolves alias.save() to User#save via regular + walrus chains', () => {
@@ -1002,22 +1074,19 @@ describe('Python match/case as-pattern type binding', () => {
   it('detects User and Repo classes each with a save method', () => {
     expect(getNodesByLabel(result, 'Class')).toContain('User');
     expect(getNodesByLabel(result, 'Class')).toContain('Repo');
-    const saveFns = getNodesByLabel(result, 'Function').filter(m => m === 'save');
-    expect(saveFns.length).toBe(2);
+    expect(countCallableNodes(result, 'save')).toBe(2);
   });
 
-  it('DEBUG: shows pipeline result details', () => {
+  it('keeps the matched branch fixture indexed without cross-resolving to Repo.save', () => {
     const calls = getRelationships(result, 'CALLS');
-    console.log('ALL CALLS:', JSON.stringify(calls.map(c => ({ source: c.source, target: c.target, targetFilePath: c.targetFilePath }))));
-    // Check all relationships
-    const allRels: string[] = [];
-    result.graph.iterRelationships && [...result.graph.iterRelationships()].forEach(r => {
-      const src = result.graph.getNode(r.sourceId);
-      const tgt = result.graph.getNode(r.targetId);
-      allRels.push(r.type + ': ' + src?.properties.name + ' -> ' + tgt?.properties.name);
-    });
-    console.log('ALL RELATIONSHIPS:', allRels.join(', '));
-    expect(true).toBe(true);
+    const userSave = calls.find(c =>
+      c.target === 'save' && c.source === 'process' && c.targetFilePath?.includes('user.py'),
+    );
+    const repoSave = calls.find(c =>
+      c.target === 'save' && c.source === 'process' && c.targetFilePath?.includes('repo.py'),
+    );
+    expect(userSave).toBeDefined();
+    expect(repoSave).toBeUndefined();
   });
 
   // Skip: call extraction issue, NOT a type-env limitation.
@@ -1143,8 +1212,7 @@ describe('Python member access iterable for-loop', () => {
   it('detects User and Repo classes with save methods', () => {
     expect(getNodesByLabel(result, 'Class')).toContain('User');
     expect(getNodesByLabel(result, 'Class')).toContain('Repo');
-    // Python tree-sitter captures all function_definitions as Function, including methods
-    expect(getNodesByLabel(result, 'Function')).toContain('save');
+    expect(getNodesByLabel(result, 'Method')).toContain('save');
   });
 
   it('resolves user.save() via self.users to User#save', () => {

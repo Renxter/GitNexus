@@ -633,6 +633,111 @@ describe('processCallsFromExtracted', () => {
     expect(rels[0].sourceId).toBe('Function:src/index.ts:processUser');
     expect(rels[1].sourceId).toBe('Function:src/index.ts:processRepo');
   });
+
+  it('resolves free-call callable objects to forward on the inferred class', async () => {
+    ctx.symbols.add('src/model.py', 'ToyModel', 'Class:src/model.py:ToyModel', 'Class');
+    ctx.symbols.add('src/model.py', 'forward', 'Method:src/model.py:ToyModel:forward', 'Method', {
+      ownerId: 'Class:src/model.py:ToyModel',
+    });
+
+    const constructorBindings: FileConstructorBindings[] = [{
+      filePath: 'src/model.py',
+      bindings: [
+        { scope: 'train_step@0', varName: 'model', calleeName: 'ToyModel' },
+      ],
+    }];
+
+    const calls: ExtractedCall[] = [{
+      filePath: 'src/model.py',
+      calledName: 'model',
+      sourceId: 'Function:src/model.py:train_step',
+      callForm: 'free',
+    }];
+
+    await processCallsFromExtracted(graph, calls, ctx, undefined, constructorBindings);
+
+    const rels = graph.relationships.filter(r => r.type === 'CALLS');
+    expect(rels).toHaveLength(1);
+    expect(rels[0].targetId).toBe('Method:src/model.py:ToyModel:forward');
+  });
+
+  it('resolves self-bound callable members to forward via member bindings', async () => {
+    ctx.symbols.add('src/model.py', 'ToyModel', 'Class:src/model.py:ToyModel', 'Class');
+    ctx.symbols.add('src/model.py', 'Encoder', 'Class:src/model.py:Encoder', 'Class');
+    ctx.symbols.add('src/model.py', 'forward', 'Method:src/model.py:ToyModel:forward', 'Method', {
+      ownerId: 'Class:src/model.py:ToyModel',
+    });
+    ctx.symbols.add('src/model.py', 'forward', 'Method:src/model.py:Encoder:forward', 'Method', {
+      ownerId: 'Class:src/model.py:Encoder',
+    });
+
+    const constructorBindings: FileConstructorBindings[] = [{
+      filePath: 'src/model.py',
+      bindings: [],
+      memberBindings: [
+        {
+          scope: '__init__@0',
+          ownerClassName: 'ToyModel',
+          memberName: 'encoder',
+          calleeName: 'Encoder',
+        },
+      ],
+    }];
+
+    const calls: ExtractedCall[] = [{
+      filePath: 'src/model.py',
+      calledName: 'encoder',
+      sourceId: 'Method:src/model.py:ToyModel:forward',
+      receiverName: 'self',
+      receiverTypeName: 'ToyModel',
+      callForm: 'member',
+    }];
+
+    await processCallsFromExtracted(graph, calls, ctx, undefined, constructorBindings);
+
+    const rels = graph.relationships.filter(r => r.type === 'CALLS');
+    expect(rels).toHaveLength(1);
+    expect(rels[0].targetId).toBe('Method:src/model.py:Encoder:forward');
+  });
+
+  it('falls back to __call__ when a resolved callable type has no forward method', async () => {
+    ctx.symbols.add('src/model.py', 'ToyModel', 'Class:src/model.py:ToyModel', 'Class');
+    ctx.symbols.add('src/model.py', 'Projector', 'Class:src/model.py:Projector', 'Class');
+    ctx.symbols.add('src/model.py', 'forward', 'Method:src/model.py:ToyModel:forward', 'Method', {
+      ownerId: 'Class:src/model.py:ToyModel',
+    });
+    ctx.symbols.add('src/model.py', '__call__', 'Method:src/model.py:Projector:__call__', 'Method', {
+      ownerId: 'Class:src/model.py:Projector',
+    });
+
+    const constructorBindings: FileConstructorBindings[] = [{
+      filePath: 'src/model.py',
+      bindings: [],
+      memberBindings: [
+        {
+          scope: '__init__@0',
+          ownerClassName: 'ToyModel',
+          memberName: 'projector',
+          calleeName: 'Projector',
+        },
+      ],
+    }];
+
+    const calls: ExtractedCall[] = [{
+      filePath: 'src/model.py',
+      calledName: 'projector',
+      sourceId: 'Method:src/model.py:ToyModel:forward',
+      receiverName: 'self',
+      receiverTypeName: 'ToyModel',
+      callForm: 'member',
+    }];
+
+    await processCallsFromExtracted(graph, calls, ctx, undefined, constructorBindings);
+
+    const rels = graph.relationships.filter(r => r.type === 'CALLS');
+    expect(rels).toHaveLength(1);
+    expect(rels[0].targetId).toBe('Method:src/model.py:Projector:__call__');
+  });
 });
 
 describe('extractReturnTypeName', () => {

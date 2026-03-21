@@ -36,6 +36,13 @@ description: "Use when the user asks how code works, wants to understand archite
 - [ ] Read source files for implementation details
 ```
 
+## Python / Model-Code Notes
+
+- In Python, direct class-owned functions are indexed as `Method` nodes.
+- `gitnexus_context({name: "<ClassName>"})` now aggregates the class's `owned_methods`, incoming callers, outgoing callees, and process participation.
+- Callable-object resolution covers common model patterns such as `model(inputs)` and `self.encoder(inputs)` when the instance or member type can be inferred.
+- For deep-learning repos, use `query` to find the training or inference flow first, then `context` on the model class or `forward` method, then read the source file for tensor-level details.
+
 ## Resources
 
 | Resource                                | What you get                                            |

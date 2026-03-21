@@ -33,12 +33,21 @@ For any task involving code understanding, debugging, impact analysis, or refact
 | Tool             | What it gives you                                                        |
 | ---------------- | ------------------------------------------------------------------------ |
 | `query`          | Process-grouped code intelligence — execution flows related to a concept |
-| `context`        | 360-degree symbol view — categorized refs, processes it participates in  |
-| `impact`         | Symbol blast radius — what breaks at depth 1/2/3 with confidence         |
+| `context`        | 360-degree symbol view — categorized refs, processes, and class-owned method aggregation |
+| `impact`         | Symbol blast radius — what breaks at depth 1/2/3 with confidence; class targets aggregate owned methods |
 | `detect_changes` | Git-diff impact — what do your current changes affect                    |
 | `rename`         | Multi-file coordinated rename with confidence-tagged edits               |
 | `cypher`         | Raw graph queries (read `gitnexus://repo/{name}/schema` first)           |
 | `list_repos`     | Discover indexed repos                                                   |
+
+## Python Notes
+
+- Python class-owned functions are indexed as `Method` nodes, not generic `Function` nodes.
+- `context(Class)` now returns `owned_methods` plus aggregated callers, callees, and process participation.
+- `impact(Class)` seeds traversal from the class's owned methods, which is especially useful for model-style Python code.
+- Callable-object resolution covers typed local instances such as `model(inputs)` and `self`-bound callable attributes initialized in `__init__`.
+
+> After upgrading to this behavior, run a full reindex (`npx gitnexus analyze --force`) because Python owned-method IDs changed. Preserve embeddings with `--embeddings` if the repo already has them.
 
 ## Resources Reference
 

@@ -1,5 +1,5 @@
 import type { SyntaxNode } from '../utils.js';
-import type { LanguageTypeConfig, ParameterExtractor, TypeBindingExtractor, InitializerExtractor, ClassNameLookup, ConstructorBindingScanner, PendingAssignmentExtractor, PatternBindingExtractor, ForLoopExtractor } from './types.js';
+import type { LanguageTypeConfig, ParameterExtractor, TypeBindingExtractor, InitializerExtractor, ClassNameLookup, ConstructorBindingScanner, MemberBindingScanner, PendingAssignmentExtractor, PatternBindingExtractor, ForLoopExtractor } from './types.js';
 import { extractSimpleTypeName, extractVarName, extractElementTypeFromString, extractGenericTypeArgs, resolveIterableElementType, methodToTypeArgPosition, type TypeArgPosition } from './shared.js';
 
 const DECLARATION_NODE_TYPES: ReadonlySet<string> = new Set([
@@ -60,13 +60,16 @@ const extractParameter: ParameterExtractor = (node: SyntaxNode, env: Map<string,
     nameNode = node.childForFieldName('name');
     typeNode = node.childForFieldName('type');
   } else {
-    nameNode = node.childForFieldName('name') ?? node.childForFieldName('pattern');
-    typeNode = node.childForFieldName('type');
+    nameNode = node.childForFieldName('name')
+      ?? node.childForFieldName('pattern')
+      ?? (node.firstNamedChild?.type === 'identifier' ? node.firstNamedChild : null);
+    typeNode = node.childForFieldName('type')
+      ?? (node.namedChildCount >= 2 ? node.namedChild(node.namedChildCount - 1) : null);
   }
 
   if (!nameNode || !typeNode) return;
   const varName = extractVarName(nameNode);
-  const typeName = extractSimpleTypeName(typeNode);
+  const typeName = extractSimpleTypeName(typeNode) ?? typeNode.text;
   if (varName && typeName) env.set(varName, typeName);
 };
 
@@ -132,6 +135,34 @@ const scanConstructorBinding: ConstructorBindingScanner = (node) => {
   const calleeName = extractSimpleTypeName(func);
   if (!calleeName) return undefined;
   return { varName: left.text, calleeName };
+};
+
+/** Python: self.encoder = Encoder() — capture callable member binding for __init__-scoped verification. */
+const scanMemberBinding: MemberBindingScanner = (node) => {
+  if (node.type !== 'assignment') return undefined;
+  if (node.childForFieldName('type')) return undefined;
+
+  const left = node.childForFieldName('left');
+  const right = node.childForFieldName('right');
+  if (!left || !right) return undefined;
+  if (left.type !== 'attribute') return undefined;
+  if (right.type !== 'call') return undefined;
+
+  const objectNode = left.childForFieldName('object');
+  const attributeNode = left.childForFieldName('attribute');
+  if (!objectNode || !attributeNode) return undefined;
+  if (objectNode.type !== 'identifier' || objectNode.text !== 'self') return undefined;
+  if (attributeNode.type !== 'identifier') return undefined;
+
+  const func = right.childForFieldName('function');
+  if (!func) return undefined;
+  const calleeName = extractSimpleTypeName(func);
+  if (!calleeName) return undefined;
+
+  return {
+    memberName: attributeNode.text,
+    calleeName,
+  };
 };
 
 const FOR_LOOP_NODE_TYPES: ReadonlySet<string> = new Set([
@@ -378,6 +409,7 @@ export const typeConfig: LanguageTypeConfig = {
   extractParameter,
   extractInitializer,
   scanConstructorBinding,
+  scanMemberBinding,
   extractForLoopBinding,
   extractPendingAssignment,
   extractPatternBinding,

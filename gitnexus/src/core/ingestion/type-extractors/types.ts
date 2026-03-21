@@ -19,6 +19,10 @@ export type InitializerExtractor = (node: SyntaxNode, env: Map<string, string>, 
  *  (e.g. $this->getUser() in PHP provides the enclosing class name). */
 export type ConstructorBindingScanner = (node: SyntaxNode) => { varName: string; calleeName: string; receiverClassName?: string } | undefined;
 
+/** Scans an AST node for `self.attr = callee()`-style callable member bindings.
+ *  Used for dynamic dispatch patterns such as Python nn.Module attributes initialized in __init__. */
+export type MemberBindingScanner = (node: SyntaxNode) => { memberName: string; calleeName: string } | undefined;
+
 /** Extracts a return type string from a method/function definition node.
  *  Used for languages where return types are expressed in comments (e.g. YARD @return [Type])
  *  rather than in AST fields. Returns undefined if no return type can be determined. */
@@ -88,6 +92,8 @@ export interface LanguageTypeConfig {
    *  Called on every AST node during buildTypeEnv walk; returns undefined for non-matches.
    *  The callee binding is unverified — the caller must confirm against the SymbolTable. */
   scanConstructorBinding?: ConstructorBindingScanner;
+  /** Scan for class-member callable bindings (for example `self.encoder = Encoder()`). */
+  scanMemberBinding?: MemberBindingScanner;
   /** Extract return type from comment-based annotations (e.g. YARD @return [Type]).
    *  Called as fallback when extractMethodSignature finds no AST-based return type. */
   extractReturnType?: ReturnTypeExtractor;

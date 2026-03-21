@@ -73,6 +73,8 @@ gitnexus_impact({
   - authRouter (src/routes/auth.ts:22) [CALLS, 95%]
 ```
 
+For class targets, `gitnexus_impact` now computes blast radius from the class's owned methods rather than the class node's direct edges. This is especially important for Python classes where the interesting behavior lives in methods like `forward`, `__call__`, or helper methods invoked through `self`-bound members.
+
 **gitnexus_detect_changes** — git-diff based impact analysis:
 
 ```
@@ -95,3 +97,5 @@ gitnexus_detect_changes({scope: "staged"})
 
 3. Risk: 2 direct callers, 2 processes = MEDIUM
 ```
+
+> After upgrading to the owner-qualified Python method IDs, run `npx gitnexus analyze --force` before trusting class-level impact results. Add `--embeddings` if the repo already had embeddings enabled.

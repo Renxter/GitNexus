@@ -98,6 +98,19 @@ GitNexus builds a complete knowledge graph of your codebase through a multi-phas
 
 The result is a **LadybugDB graph database** stored locally in `.gitnexus/` with full-text search and semantic embeddings.
 
+### Python Callable Graphing
+
+GitNexus now resolves common Python callable-object patterns in addition to direct `obj.method()` calls:
+
+- typed local callable instances such as `model(inputs)` → `Model.forward`
+- `self`-bound callable attributes initialized in `__init__`, such as `self.encoder(inputs)`
+- factory-returned members when the factory has a declared return type
+- `__call__` as a fallback when a callable type has no unique `forward`
+
+For class targets, `context` aggregates owned methods, callers, callees, and process participation, and `impact` computes blast radius from those owned methods.
+
+> Upgrading from an older index requires a full reindex because Python owned-method node IDs changed. Run `gitnexus analyze --force` after upgrading, and preserve embeddings with `--embeddings` if the repo already uses them.
+
 ## MCP Tools
 
 Your AI agent gets these tools automatically:
@@ -149,6 +162,13 @@ gitnexus clean                   # Delete index for current repo
 gitnexus clean --all --force     # Delete all indexes
 gitnexus wiki [path]             # Generate LLM-powered docs from knowledge graph
 gitnexus wiki --model <model>    # Wiki with custom LLM model (default: gpt-4o-mini)
+```
+
+If you are upgrading from a version that did not owner-qualify Python method IDs, rerun a full index build:
+
+```bash
+gitnexus analyze --force
+gitnexus analyze --force --embeddings   # preserve semantic search if embeddings were enabled
 ```
 
 ## Multi-Repo Support

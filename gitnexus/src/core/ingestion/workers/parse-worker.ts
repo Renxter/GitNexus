@@ -31,6 +31,8 @@ import {
   isBuiltInOrNoise,
   getDefinitionNodeFromCaptures,
   findEnclosingClassId,
+  normalizePythonCallableOwnership,
+  generateDefinitionNodeId,
   extractMethodSignature,
   countCallArguments,
   inferCallForm,
@@ -40,7 +42,7 @@ import {
   extractCallChain,
 } from '../utils.js';
 import { buildTypeEnv } from '../type-env.js';
-import type { ConstructorBinding } from '../type-env.js';
+import type { ConstructorBinding, ClassMemberBinding } from '../type-env.js';
 import { isNodeExported } from '../export-detection.js';
 import { detectFrameworkFromAST } from '../framework-detection.js';
 import { typeConfigs } from '../type-extractors/index.js';
@@ -110,6 +112,8 @@ export interface ExtractedCall {
   receiverName?: string;
   /** Resolved type name of the receiver (e.g., 'User' for user.save() when user: User) */
   receiverTypeName?: string;
+  /** Resolved callable-object type for dynamic invocation fallback (e.g. model(inputs) -> Model.forward). */
+  callableTypeName?: string;
   /**
    * Chained call names when the receiver is itself a call expression.
    * For `svc.getUser().save()`, the `save` ExtractedCall gets receiverCallChain = ['getUser']
@@ -143,6 +147,7 @@ export interface ExtractedRoute {
 export interface FileConstructorBindings {
   filePath: string;
   bindings: ConstructorBinding[];
+  memberBindings?: ClassMemberBinding[];
 }
 
 export interface ParseWorkerResult {
@@ -221,7 +226,9 @@ const findEnclosingFunctionId = (node: any, filePath: string): string | null => 
     if (FUNCTION_NODE_TYPES.has(current.type)) {
       const { funcName, label } = extractFunctionName(current);
       if (funcName) {
-        return generateId(label, `${filePath}:${funcName}`);
+        const language = getLanguageFromFilename(filePath);
+        const ownership = normalizePythonCallableOwnership(label, current, filePath, language ?? SupportedLanguages.JavaScript);
+        return generateDefinitionNodeId(ownership.label, filePath, funcName, ownership.ownerId, ownership.ownerQualifiedId);
       }
     }
     current = current.parent;
@@ -877,8 +884,12 @@ const processFileGroup = (
     const typeEnv = buildTypeEnv(tree, language);
     const callRouter = callRouters[language];
 
-    if (typeEnv.constructorBindings.length > 0) {
-      result.constructorBindings.push({ filePath: file.path, bindings: [...typeEnv.constructorBindings] });
+    if (typeEnv.constructorBindings.length > 0 || typeEnv.memberBindings.length > 0) {
+      result.constructorBindings.push({
+        filePath: file.path,
+        bindings: [...typeEnv.constructorBindings],
+        ...(typeEnv.memberBindings.length > 0 ? { memberBindings: [...typeEnv.memberBindings] } : {}),
+      });
     }
 
     let matches;
@@ -1000,6 +1011,7 @@ const processFileGroup = (
             const callForm = inferCallForm(callNode, callNameNode);
             let receiverName = callForm === 'member' ? extractReceiverName(callNameNode) : undefined;
             let receiverTypeName = receiverName ? typeEnv.lookup(receiverName, callNode) : undefined;
+            const callableTypeName = callForm === 'free' ? typeEnv.lookup(calledName, callNode) : undefined;
             let receiverCallChain: string[] | undefined;
 
             // When the receiver is a call_expression (e.g. svc.getUser().save()),
@@ -1036,6 +1048,7 @@ const processFileGroup = (
               ...(callForm !== undefined ? { callForm } : {}),
               ...(receiverName !== undefined ? { receiverName } : {}),
               ...(receiverTypeName !== undefined ? { receiverTypeName } : {}),
+              ...(callableTypeName !== undefined ? { callableTypeName } : {}),
               ...(receiverCallChain !== undefined ? { receiverCallChain } : {}),
             });
           }
@@ -1092,13 +1105,15 @@ const processFileGroup = (
       const nodeName = nameNode ? nameNode.text : 'init';
       const definitionNode = getDefinitionNodeFromCaptures(captureMap);
       const startLine = definitionNode ? definitionNode.startPosition.row : (nameNode ? nameNode.startPosition.row : 0);
-      const nodeId = generateId(nodeLabel, `${file.path}:${nodeName}`);
+      const ownership = normalizePythonCallableOwnership(nodeLabel, definitionNode, file.path, language);
+      const normalizedLabel = ownership.label;
+      const nodeId = generateDefinitionNodeId(normalizedLabel, file.path, nodeName, ownership.ownerId, ownership.ownerQualifiedId);
 
       let description: string | undefined;
       if (language === SupportedLanguages.PHP) {
-        if (nodeLabel === 'Property' && captureMap['definition.property']) {
+        if (normalizedLabel === 'Property' && captureMap['definition.property']) {
           description = extractPhpPropertyDescription(nodeName, captureMap['definition.property']) ?? undefined;
-        } else if (nodeLabel === 'Method' && captureMap['definition.method']) {
+        } else if (normalizedLabel === 'Method' && captureMap['definition.method']) {
           description = extractEloquentRelationDescription(captureMap['definition.method']) ?? undefined;
         }
       }
@@ -1109,7 +1124,7 @@ const processFileGroup = (
 
       let parameterCount: number | undefined;
       let returnType: string | undefined;
-      if (nodeLabel === 'Function' || nodeLabel === 'Method' || nodeLabel === 'Constructor') {
+      if (normalizedLabel === 'Function' || normalizedLabel === 'Method' || normalizedLabel === 'Constructor') {
         const sig = extractMethodSignature(definitionNode);
         parameterCount = sig.parameterCount;
         returnType = sig.returnType;
@@ -1125,7 +1140,7 @@ const processFileGroup = (
 
       result.nodes.push({
         id: nodeId,
-        label: nodeLabel,
+        label: normalizedLabel,
         properties: {
           name: nodeName,
           filePath: file.path,
@@ -1143,16 +1158,13 @@ const processFileGroup = (
         },
       });
 
-      // Compute enclosing class for Method/Constructor/Property/Function — used for both ownerId and HAS_METHOD
-      // Function is included because Kotlin/Rust/Python capture class methods as Function nodes
-      const needsOwner = nodeLabel === 'Method' || nodeLabel === 'Constructor' || nodeLabel === 'Property' || nodeLabel === 'Function';
-      const enclosingClassId = needsOwner ? findEnclosingClassId(nameNode || definitionNode, file.path) : null;
+      const enclosingClassId = ownership.ownerId;
 
       result.symbols.push({
         filePath: file.path,
         name: nodeName,
         nodeId,
-        type: nodeLabel,
+        type: normalizedLabel,
         ...(parameterCount !== undefined ? { parameterCount } : {}),
         ...(returnType !== undefined ? { returnType } : {}),
         ...(enclosingClassId ? { ownerId: enclosingClassId } : {}),

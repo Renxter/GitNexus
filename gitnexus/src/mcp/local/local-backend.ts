@@ -63,6 +63,74 @@ function logQueryError(context: string, err: unknown): void {
   console.error(`GitNexus [${context}]: ${msg}`);
 }
 
+function categorizeReferenceRows(rows: any[]): Record<string, any[]> {
+  const cats = new Map<string, Map<string, any>>();
+
+  for (const row of rows) {
+    const relType = String(row.relType || row[0] || '').toLowerCase();
+    const uid = row.uid || row[1];
+    const key = String(uid || `${row.name || row[2]}:${row.filePath || row[3] || ''}`);
+    if (!cats.has(relType)) cats.set(relType, new Map());
+
+    const bucket = cats.get(relType)!;
+    if (!bucket.has(key)) {
+      bucket.set(key, {
+        uid,
+        name: row.name || row[2],
+        filePath: row.filePath || row[3],
+        kind: row.kind || row[4],
+      });
+    }
+
+    const viaMethod = row.viaMethod || row[5];
+    if (viaMethod) {
+      const entry = bucket.get(key)!;
+      const via = new Set(entry.via_methods || []);
+      via.add(viaMethod);
+      entry.via_methods = Array.from(via).sort();
+    }
+  }
+
+  const out: Record<string, any[]> = {};
+  for (const [relType, bucket] of cats.entries()) {
+    out[relType] = Array.from(bucket.values());
+  }
+  return out;
+}
+
+function aggregateProcessRows(rows: any[]): any[] {
+  const grouped = new Map<string, any>();
+
+  for (const row of rows) {
+    const id = row.pid || row[0];
+    if (!grouped.has(id)) {
+      grouped.set(id, {
+        id,
+        name: row.label || row[1],
+        step_count: row.stepCount || row[3],
+      });
+    }
+
+    const entry = grouped.get(id)!;
+    const step = row.step || row[2];
+    const viaMethod = row.viaMethod || row[4];
+
+    if (step !== undefined && step !== null) {
+      const steps = new Set(entry.step_indices || []);
+      steps.add(step);
+      entry.step_indices = Array.from(steps).sort((a: number, b: number) => a - b);
+    }
+
+    if (viaMethod) {
+      const via = new Set(entry.via_methods || []);
+      via.add(viaMethod);
+      entry.via_methods = Array.from(via).sort();
+    }
+  }
+
+  return Array.from(grouped.values());
+}
+
 export interface CodebaseContext {
   projectName: string;
   stats: {
@@ -867,7 +935,7 @@ export class LocalBackend {
 
       symbols = await executeParameterized(repo.id, `
         MATCH (n) ${whereClause}
-        RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine${include_content ? ', n.content AS content' : ''}
+        RETURN n.id AS id, n.name AS name, labels(n)[0] AS kind, n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine${include_content ? ', n.content AS content' : ''}
         LIMIT 10
       `, queryParams);
     }
@@ -884,7 +952,7 @@ export class LocalBackend {
         candidates: symbols.map((s: any) => ({
           uid: s.id || s[0],
           name: s.name || s[1],
-          kind: s.type || s[2],
+          kind: s.kind || s.type || s[2],
           filePath: s.filePath || s[3],
           line: s.startLine || s[4],
         })),
@@ -894,6 +962,19 @@ export class LocalBackend {
     // Step 3: Build full context
     const sym = symbols[0];
     const symId = sym.id || sym[0];
+    const symType = sym.kind || sym.type || sym[2];
+
+    let ownedMethodRows: any[] = [];
+    try {
+      ownedMethodRows = await executeParameterized(repo.id, `
+        MATCH (n {id: $symId})-[:CodeRelation {type: 'HAS_METHOD'}]->(m)
+        RETURN m.id AS uid, m.name AS name, labels(m)[0] AS kind, m.filePath AS filePath
+        ORDER BY m.name
+        LIMIT 100
+      `, { symId });
+    } catch (e) { logQueryError('context:owned-methods', e); }
+
+    const isClassLike = symType === 'Class' || ownedMethodRows.length > 0;
 
     // Categorized incoming refs
     const incomingRows = await executeParameterized(repo.id, `
@@ -911,6 +992,30 @@ export class LocalBackend {
       LIMIT 30
     `, { symId });
 
+    let ownedIncomingRows: any[] = [];
+    let ownedOutgoingRows: any[] = [];
+    if (isClassLike && ownedMethodRows.length > 0) {
+      try {
+        ownedIncomingRows = await executeParameterized(repo.id, `
+          MATCH (owner {id: $symId})-[:CodeRelation {type: 'HAS_METHOD'}]->(m)
+          MATCH (caller)-[r:CodeRelation]->(m)
+          WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS']
+          RETURN r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind, m.name AS viaMethod
+          LIMIT 200
+        `, { symId });
+      } catch (e) { logQueryError('context:owned-incoming', e); }
+
+      try {
+        ownedOutgoingRows = await executeParameterized(repo.id, `
+          MATCH (owner {id: $symId})-[:CodeRelation {type: 'HAS_METHOD'}]->(m)
+          MATCH (m)-[r:CodeRelation]->(target)
+          WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS']
+          RETURN r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target)[0] AS kind, m.name AS viaMethod
+          LIMIT 200
+        `, { symId });
+      } catch (e) { logQueryError('context:owned-outgoing', e); }
+    }
+
     // Process participation
     let processRows: any[] = [];
     try {
@@ -919,43 +1024,47 @@ export class LocalBackend {
         RETURN p.id AS pid, p.heuristicLabel AS label, r.step AS step, p.stepCount AS stepCount
       `, { symId });
     } catch (e) { logQueryError('context:process-participation', e); }
-    
-    // Helper to categorize refs
-    const categorize = (rows: any[]) => {
-      const cats: Record<string, any[]> = {};
-      for (const row of rows) {
-        const relType = (row.relType || row[0] || '').toLowerCase();
-        const entry = {
-          uid: row.uid || row[1],
-          name: row.name || row[2],
-          filePath: row.filePath || row[3],
-          kind: row.kind || row[4],
-        };
-        if (!cats[relType]) cats[relType] = [];
-        cats[relType].push(entry);
-      }
-      return cats;
-    };
+
+    let ownedProcessRows: any[] = [];
+    if (isClassLike && ownedMethodRows.length > 0) {
+      try {
+        ownedProcessRows = await executeParameterized(repo.id, `
+          MATCH (owner {id: $symId})-[:CodeRelation {type: 'HAS_METHOD'}]->(m)
+          MATCH (m)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
+          RETURN p.id AS pid, p.heuristicLabel AS label, r.step AS step, p.stepCount AS stepCount, m.name AS viaMethod
+        `, { symId });
+      } catch (e) { logQueryError('context:owned-process-participation', e); }
+    }
     
     return {
       status: 'found',
       symbol: {
         uid: sym.id || sym[0],
         name: sym.name || sym[1],
-        kind: sym.type || sym[2],
+        kind: sym.kind || sym.type || sym[2] || (ownedMethodRows.length > 0 ? 'Class' : undefined),
         filePath: sym.filePath || sym[3],
         startLine: sym.startLine || sym[4],
         endLine: sym.endLine || sym[5],
         ...(include_content && (sym.content || sym[6]) ? { content: sym.content || sym[6] } : {}),
       },
-      incoming: categorize(incomingRows),
-      outgoing: categorize(outgoingRows),
-      processes: processRows.map((r: any) => ({
-        id: r.pid || r[0],
-        name: r.label || r[1],
-        step_index: r.step || r[2],
-        step_count: r.stepCount || r[3],
-      })),
+      ...(isClassLike ? {
+        owned_methods: ownedMethodRows.map((r: any) => ({
+          uid: r.uid || r[0],
+          name: r.name || r[1],
+          kind: r.kind || r[2],
+          filePath: r.filePath || r[3],
+        })),
+      } : {}),
+      incoming: categorizeReferenceRows([...incomingRows, ...ownedIncomingRows]),
+      outgoing: categorizeReferenceRows([...outgoingRows, ...ownedOutgoingRows]),
+      processes: isClassLike
+        ? aggregateProcessRows([...processRows, ...ownedProcessRows])
+        : processRows.map((r: any) => ({
+            id: r.pid || r[0],
+            name: r.label || r[1],
+            step_index: r.step || r[2],
+            step_count: r.stepCount || r[3],
+          })),
     };
   }
 
@@ -1347,17 +1456,38 @@ export class LocalBackend {
     const targets = await executeParameterized(repo.id, `
       MATCH (n)
       WHERE n.name = $targetName
-      RETURN n.id AS id, n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
+      RETURN n.id AS id, n.name AS name, labels(n)[0] AS kind, n.filePath AS filePath
       LIMIT 1
     `, { targetName: target });
     if (targets.length === 0) return { error: `Target '${target}' not found` };
     
     const sym = targets[0];
     const symId = sym.id || sym[0];
+    const symType = sym.kind || sym.type || sym[2];
+
+    let seedIds = [symId];
+    let ownedMethods: any[] = [];
+    try {
+      ownedMethods = await executeParameterized(repo.id, `
+        MATCH (n {id: $symId})-[:CodeRelation {type: 'HAS_METHOD'}]->(m)
+        RETURN m.id AS id, m.name AS name, labels(m)[0] AS kind, m.filePath AS filePath
+        LIMIT 100
+      `, { symId });
+    } catch (e) { logQueryError('impact:owned-methods', e); }
+
+    const isClassLike = symType === 'Class' || ownedMethods.length > 0;
+    if (isClassLike) {
+      const methodIds = ownedMethods
+        .map((m: any) => m.id || m[0])
+        .filter((id: string | undefined): id is string => Boolean(id));
+      if (methodIds.length > 0) {
+        seedIds = methodIds;
+      }
+    }
     
     const impacted: any[] = [];
-    const visited = new Set<string>([symId]);
-    let frontier = [symId];
+    const visited = new Set<string>(seedIds);
+    let frontier = [...seedIds];
     
     for (let depth = 1; depth <= maxDepth && frontier.length > 0; depth++) {
       const nextFrontier: string[] = [];
@@ -1468,8 +1598,16 @@ export class LocalBackend {
       target: {
         id: symId,
         name: sym.name || sym[1],
-        type: sym.type || sym[2],
+        type: symType || (ownedMethods.length > 0 ? 'Class' : undefined),
         filePath: sym.filePath || sym[3],
+        ...(ownedMethods.length > 0 ? {
+          owned_methods: ownedMethods.map((m: any) => ({
+            id: m.id || m[0],
+            name: m.name || m[1],
+            type: m.kind || m.type || m[2],
+            filePath: m.filePath || m[3],
+          })),
+        } : {}),
       },
       direction,
       impactedCount: impacted.length,

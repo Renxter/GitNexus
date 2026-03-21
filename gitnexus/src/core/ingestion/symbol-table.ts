@@ -34,6 +34,17 @@ export interface SymbolTable {
   lookupExactFull: (filePath: string, name: string) => SymbolDefinition | undefined;
 
   /**
+   * High Confidence: Look for a symbol in a specific file owned by a specific container.
+   * Used for class-owned same-name methods (for example Python `forward` methods in one file).
+   */
+  lookupOwned: (filePath: string, ownerId: string, name: string) => string | undefined;
+
+  /**
+   * High Confidence: Like lookupOwned(), but returns full symbol metadata.
+   */
+  lookupOwnedFull: (filePath: string, ownerId: string, name: string) => SymbolDefinition | undefined;
+
+  /**
    * Low Confidence: Look for a symbol anywhere in the project
    * Used when imports are missing or for framework magic
    */
@@ -54,6 +65,10 @@ export const createSymbolTable = (): SymbolTable => {
   // 1. File-Specific Index — stores full SymbolDefinition for O(1) lookupExactFull
   // Structure: FilePath -> (SymbolName -> SymbolDefinition)
   const fileIndex = new Map<string, Map<string, SymbolDefinition>>();
+
+  // 1b. Owner-aware file index for same-file same-name owned callables
+  // Structure: FilePath -> (OwnerId -> (SymbolName -> SymbolDefinition))
+  const ownedFileIndex = new Map<string, Map<string, Map<string, SymbolDefinition>>>();
 
   // 2. Global Reverse Index (The "Backup")
   // Structure: SymbolName -> [List of Definitions]
@@ -81,6 +96,17 @@ export const createSymbolTable = (): SymbolTable => {
     }
     fileIndex.get(filePath)!.set(name, def);
 
+    if (def.ownerId) {
+      if (!ownedFileIndex.has(filePath)) {
+        ownedFileIndex.set(filePath, new Map());
+      }
+      const fileOwners = ownedFileIndex.get(filePath)!;
+      if (!fileOwners.has(def.ownerId)) {
+        fileOwners.set(def.ownerId, new Map());
+      }
+      fileOwners.get(def.ownerId)!.set(name, def);
+    }
+
     // B. Add to Global Index (same object reference)
     if (!globalIndex.has(name)) {
       globalIndex.set(name, []);
@@ -96,6 +122,14 @@ export const createSymbolTable = (): SymbolTable => {
     return fileIndex.get(filePath)?.get(name);
   };
 
+  const lookupOwned = (filePath: string, ownerId: string, name: string): string | undefined => {
+    return ownedFileIndex.get(filePath)?.get(ownerId)?.get(name)?.nodeId;
+  };
+
+  const lookupOwnedFull = (filePath: string, ownerId: string, name: string): SymbolDefinition | undefined => {
+    return ownedFileIndex.get(filePath)?.get(ownerId)?.get(name);
+  };
+
   const lookupFuzzy = (name: string): SymbolDefinition[] => {
     return globalIndex.get(name) || [];
   };
@@ -107,8 +141,9 @@ export const createSymbolTable = (): SymbolTable => {
 
   const clear = () => {
     fileIndex.clear();
+    ownedFileIndex.clear();
     globalIndex.clear();
   };
 
-  return { add, lookupExact, lookupExactFull, lookupFuzzy, getStats, clear };
+  return { add, lookupExact, lookupExactFull, lookupOwned, lookupOwnedFull, lookupFuzzy, getStats, clear };
 };
