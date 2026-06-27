@@ -64,6 +64,59 @@ describe('generateAIContextFiles', () => {
     expect(starts).toBe(1);
   });
 
+  it('does not append to existing instruction files without a GitNexus marker by default', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-ai-existing-'));
+    const storageDir = path.join(repoDir, '.gitnexus');
+    const agentsPath = path.join(repoDir, 'AGENTS.md');
+    const claudePath = path.join(repoDir, 'CLAUDE.md');
+    const existing = '# Project Instructions\n\nKeep local bootstrap content.\n';
+
+    try {
+      await fs.mkdir(storageDir, { recursive: true });
+      await fs.writeFile(agentsPath, existing, 'utf-8');
+      await fs.writeFile(claudePath, existing, 'utf-8');
+
+      const result = await generateAIContextFiles(repoDir, storageDir, 'TestProject', { nodes: 10 });
+
+      expect(await fs.readFile(agentsPath, 'utf-8')).toBe(existing);
+      expect(await fs.readFile(claudePath, 'utf-8')).toBe(existing);
+      expect(result.files.some(file => file.startsWith('AGENTS.md'))).toBe(false);
+      expect(result.files.some(file => file.startsWith('CLAUDE.md'))).toBe(false);
+    } finally {
+      await fs.rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it('appends to existing instruction files when explicitly requested', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-ai-append-'));
+    const storageDir = path.join(repoDir, '.gitnexus');
+    const agentsPath = path.join(repoDir, 'AGENTS.md');
+    const claudePath = path.join(repoDir, 'CLAUDE.md');
+    const existing = '# Project Instructions\n\nKeep local bootstrap content.\n';
+
+    try {
+      await fs.mkdir(storageDir, { recursive: true });
+      await fs.writeFile(agentsPath, existing, 'utf-8');
+      await fs.writeFile(claudePath, existing, 'utf-8');
+
+      const result = await generateAIContextFiles(
+        repoDir,
+        storageDir,
+        'TestProject',
+        { nodes: 10 },
+        undefined,
+        { appendToExisting: true },
+      );
+
+      expect(await fs.readFile(agentsPath, 'utf-8')).toContain('gitnexus:start');
+      expect(await fs.readFile(claudePath, 'utf-8')).toContain('gitnexus:start');
+      expect(result.files).toContain('AGENTS.md (appended)');
+      expect(result.files).toContain('CLAUDE.md (appended)');
+    } finally {
+      await fs.rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
   it('installs skills files', async () => {
     const stats = { nodes: 10 };
     const result = await generateAIContextFiles(tmpDir, storagePath, 'TestProject', stats);

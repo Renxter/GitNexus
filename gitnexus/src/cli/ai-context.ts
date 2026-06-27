@@ -24,6 +24,17 @@ interface RepoStats {
   processes?: number;
 }
 
+export interface AIContextOptions {
+  /**
+   * Append GitNexus context to existing instruction files that do not already
+   * have a GitNexus-managed marker block. Defaults to false so project-owned
+   * AGENTS.md / CLAUDE.md files are not modified during routine indexing.
+   */
+  appendToExisting?: boolean;
+}
+
+type UpsertResult = 'created' | 'updated' | 'appended' | 'skipped';
+
 const GITNEXUS_START_MARKER = '<!-- gitnexus:start -->';
 const GITNEXUS_END_MARKER = '<!-- gitnexus:end -->';
 
@@ -166,13 +177,14 @@ async function fileExists(filePath: string): Promise<boolean> {
 /**
  * Create or update GitNexus section in a file
  * - If file doesn't exist: create with GitNexus content
- * - If file exists without GitNexus section: append
+ * - If file exists without GitNexus section: skip by default, append only when requested
  * - If file exists with GitNexus section: replace that section
  */
 async function upsertGitNexusSection(
   filePath: string,
-  content: string
-): Promise<'created' | 'updated' | 'appended'> {
+  content: string,
+  options: AIContextOptions = {}
+): Promise<UpsertResult> {
   const exists = await fileExists(filePath);
 
   if (!exists) {
@@ -193,6 +205,10 @@ async function upsertGitNexusSection(
     const newContent = before + content + after;
     await fs.writeFile(filePath, newContent.trim() + '\n', 'utf-8');
     return 'updated';
+  }
+
+  if (!options.appendToExisting) {
+    return 'skipped';
   }
 
   // Append new section
@@ -285,20 +301,25 @@ export async function generateAIContextFiles(
   _storagePath: string,
   projectName: string,
   stats: RepoStats,
-  generatedSkills?: GeneratedSkillInfo[]
+  generatedSkills?: GeneratedSkillInfo[],
+  options: AIContextOptions = {}
 ): Promise<{ files: string[] }> {
   const content = generateGitNexusContent(projectName, stats, generatedSkills);
   const createdFiles: string[] = [];
 
   // Create AGENTS.md (standard for Cursor, Windsurf, OpenCode, Cline, etc.)
   const agentsPath = path.join(repoPath, 'AGENTS.md');
-  const agentsResult = await upsertGitNexusSection(agentsPath, content);
-  createdFiles.push(`AGENTS.md (${agentsResult})`);
+  const agentsResult = await upsertGitNexusSection(agentsPath, content, options);
+  if (agentsResult !== 'skipped') {
+    createdFiles.push(`AGENTS.md (${agentsResult})`);
+  }
 
   // Create CLAUDE.md (for Claude Code)
   const claudePath = path.join(repoPath, 'CLAUDE.md');
-  const claudeResult = await upsertGitNexusSection(claudePath, content);
-  createdFiles.push(`CLAUDE.md (${claudeResult})`);
+  const claudeResult = await upsertGitNexusSection(claudePath, content, options);
+  if (claudeResult !== 'skipped') {
+    createdFiles.push(`CLAUDE.md (${claudeResult})`);
+  }
 
   // Install skills to .claude/skills/gitnexus/
   const installedSkills = await installSkills(repoPath);

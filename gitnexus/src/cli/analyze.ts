@@ -47,6 +47,7 @@ export interface AnalyzeOptions {
   force?: boolean;
   embeddings?: boolean;
   skills?: boolean;
+  writeAgentContext?: boolean;
   verbose?: boolean;
 }
 
@@ -112,7 +113,7 @@ export const analyzeCommand = async (
   const currentCommit = getCurrentCommit(repoPath);
   const existingMeta = await loadMeta(storagePath);
 
-  if (existingMeta && !options?.force && !options?.skills && existingMeta.lastCommit === currentCommit) {
+  if (existingMeta && !options?.force && !options?.skills && !options?.writeAgentContext && existingMeta.lastCommit === currentCommit) {
     console.log('  Already up to date\n');
     return;
   }
@@ -344,7 +345,7 @@ export const analyzeCommand = async (
     communities: pipelineResult.communityResult?.stats.totalCommunities,
     clusters: aggregatedClusterCount,
     processes: pipelineResult.processResult?.stats.totalProcesses,
-  }, generatedSkills);
+  }, generatedSkills, { appendToExisting: options?.writeAgentContext });
 
   await closeLbug();
   // Note: we intentionally do NOT call disposeEmbedder() here.
